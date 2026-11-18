@@ -30,6 +30,7 @@ each line when merging a newer upstream: if upstream fixed it, take theirs and d
 | Commit | What | Why |
 |---|---|---|
 | `5bce25c5a04c` | `gtdem://{z}/{x}/{y}` raster-dem tiles generated in-process by a C callback (`mln_gpst_set_dem_provider`, exported), on their own worker thread, newest first, cancel-aware | the terrain uses our offline height data (`_terrain` files) through the engine |
+| (online fallback commit) | `gtdem://` tile without offline data (provider returns 0) is re-requested from the URL set by `mln_gpst_set_dem_online_url` (exported, `{z}/{x}/{y}` template) through the normal loader (ambient cache, then network). Provider not registered yet → no content, no online request | offline tiles never go online; outside the downloaded maps the routing server `/terrain/tile.php` (engine `GetTerrainTile`) fills in. URL from engine `GTWebClient::GetTerrainTilesURL()` |
 | `ce2989903093` | the custom MBTiles hook answers only `.pbf`/`.mvt` requests | it answered the raster-dem requests with vector tiles |
 | `d4f19bd1d313` | Android `Projection.toScreenLocation/fromScreenLocation(…, elevation)`, `MapLibreMap.setTileLodMode` | pin/tap positions on the terrain; ADAPTIVE tile LOD (see below). Not in upstream. |
 | `da608fe43b3f` | `Map::setCenterAltitude` / Android `MapLibreMap.setCenterAltitude`: hold the centre altitude over running transitions | close-up terrain switch drives the camera height with the growing relief |

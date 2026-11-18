@@ -24,7 +24,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // GPS Tuner: elevation tiles generated in-process by the host app ("gtdem://{z}/{x}/{y}").
@@ -37,7 +40,17 @@ namespace {
 std::atomic<GpstDemProviderFn> gpstDemProvider{nullptr};
 std::atomic<void*> gpstDemProviderContext{nullptr};
 
+// URL template ({z}, {x}, {y}) of the online elevation tiles, requested only for the tiles the
+// provider has no data for. Empty: no online tiles.
+std::mutex gpstDemOnlineUrlMutex;
+std::string gpstDemOnlineUrl;
+
 } // namespace
+
+extern "C" __attribute__((visibility("default"))) void mln_gpst_set_dem_online_url(const char* urlTemplate) {
+    std::lock_guard<std::mutex> lock(gpstDemOnlineUrlMutex);
+    gpstDemOnlineUrl = urlTemplate ? urlTemplate : "";
+}
 
 extern "C" __attribute__((visibility("default"))) void mln_gpst_set_dem_provider(GpstDemProviderFn provider,
                                                                                   void* context) {
@@ -56,20 +69,48 @@ bool isGpstDemRequest(const Resource& resource) {
     return resource.url.rfind(gpstDemScheme, 0) == 0;
 }
 
+// The online elevation tile in place of a "gtdem://" tile, if an online URL is set
+std::optional<Resource> gpstDemOnlineResource(const Resource& resource) {
+    std::string urlTemplate;
+    {
+        std::lock_guard<std::mutex> lock(gpstDemOnlineUrlMutex);
+        urlTemplate = gpstDemOnlineUrl;
+    }
+    if (urlTemplate.empty() || !resource.tileData) {
+        return std::nullopt;
+    }
+
+    const auto& tile = *resource.tileData;
+    const std::pair<std::string, std::string> tokens[] = {
+        {"{z}", std::to_string(tile.z)}, {"{x}", std::to_string(tile.x)}, {"{y}", std::to_string(tile.y)}};
+    std::string url = urlTemplate;
+    for (const auto& [token, value] : tokens) {
+        for (auto pos = url.find(token); pos != std::string::npos; pos = url.find(token, pos + value.size())) {
+            url.replace(pos, token.size(), value);
+        }
+    }
+
+    Resource online = resource;
+    online.url = url;
+    online.tileData->urlTemplate = urlTemplate;
+    return online;
+}
+
 // Encodes the elevations as a Terrarium PNG: height = (R * 256 + G + B / 256) - 32768.
-Response loadGpstDemTile(const Resource& resource) {
-    Response response;
+// Returns false when the provider has no data for the tile.
+bool loadGpstDemTile(const Resource& resource, Response& response) {
     const auto provider = gpstDemProvider.load();
     if (!provider || !resource.tileData) {
+        // Not known whether the tile has offline data: no online request either
         response.noContent = true;
-        return response;
+        return true;
     }
 
     const auto& tile = *resource.tileData;
     std::vector<float> elevations(gpstDemTileSize * gpstDemTileSize);
     if (!provider(gpstDemProviderContext.load(), tile.z, tile.x, tile.y, gpstDemTileSize, elevations.data())) {
         response.noContent = true;
-        return response;
+        return false;
     }
 
     PremultipliedImage image({gpstDemTileSize, gpstDemTileSize});
@@ -85,27 +126,29 @@ Response loadGpstDemTile(const Resource& resource) {
 
     response.data = std::make_shared<std::string>(encodePNG(image));
     response.expires = Timestamp::max();
-    return response;
+    return true;
 }
 
 // Generates the elevation tiles on their own thread, so they never hold up the other requests
 // of the resource loader thread (vector tiles). Newest requests first: those are the tiles the
 // current view needs. Requests cancelled before they are reached (tiles that left the view)
-// are dropped without generating them.
+// are dropped without generating them. Tiles without offline data go to the fallback, if any.
 class GpstDemWorker {
 public:
     using Callback = std::function<void(const Response&)>;
+    using Fallback = std::function<void(std::shared_ptr<std::atomic<bool>> cancelled)>;
 
     static GpstDemWorker& get() {
         static GpstDemWorker worker;
         return worker;
     }
 
-    std::shared_ptr<std::atomic<bool>> post(const Resource& resource, Callback callback) {
+    std::shared_ptr<std::atomic<bool>> post(const Resource& resource, Callback callback, Fallback fallback) {
         auto cancelled = std::make_shared<std::atomic<bool>>(false);
         {
             std::lock_guard<std::mutex> lock(mutex);
-            jobs.push_back(std::make_unique<Job>(Job{resource, std::move(callback), cancelled}));
+            jobs.push_back(
+                std::make_unique<Job>(Job{resource, std::move(callback), std::move(fallback), cancelled}));
         }
         condition.notify_one();
         return cancelled;
@@ -124,6 +167,7 @@ private:
     struct Job {
         Resource resource;
         Callback callback;
+        Fallback fallback;
         std::shared_ptr<std::atomic<bool>> cancelled;
     };
 
@@ -142,8 +186,14 @@ private:
                 jobs.pop_back();
             }
             if (job->cancelled->load()) continue;
-            Response response = loadGpstDemTile(job->resource);
-            if (!job->cancelled->load()) job->callback(response);
+            Response response;
+            const bool loaded = loadGpstDemTile(job->resource, response);
+            if (job->cancelled->load()) continue;
+            if (loaded || !job->fallback) {
+                job->callback(response);
+            } else {
+                job->fallback(job->cancelled);
+            }
         }
     }
 
@@ -168,18 +218,31 @@ private:
 
 class MainResourceLoaderThread {
 public:
-    MainResourceLoaderThread(std::shared_ptr<FileSource> assetFileSource_,
+    MainResourceLoaderThread(ActorRef<MainResourceLoaderThread> self_,
+                             std::shared_ptr<FileSource> assetFileSource_,
                              std::shared_ptr<FileSource> databaseFileSource_,
                              std::shared_ptr<FileSource> localFileSource_,
                              std::shared_ptr<FileSource> onlineFileSource_,
                              std::shared_ptr<FileSource> mbtilesFileSource_,
                              std::shared_ptr<FileSource> pmtilesFileSource_)
-        : assetFileSource(std::move(assetFileSource_)),
+        : self(std::move(self_)),
+          assetFileSource(std::move(assetFileSource_)),
           databaseFileSource(std::move(databaseFileSource_)),
           localFileSource(std::move(localFileSource_)),
           onlineFileSource(std::move(onlineFileSource_)),
           mbtilesFileSource(std::move(mbtilesFileSource_)),
           pmtilesFileSource(std::move(pmtilesFileSource_)) {}
+
+    // A "gtdem://" tile without offline data: the online tile in its place (cache, then network)
+    void requestGpstDemOnline(AsyncRequest* req,
+                              const Resource& resource,
+                              const ActorRef<FileSourceRequest>& ref,
+                              const std::shared_ptr<std::atomic<bool>>& cancelled) {
+        // Requests are cancelled on this thread: not cancelled means still alive
+        if (cancelled->load()) return;
+        tasks.erase(req);
+        request(req, resource, ref);
+    }
 
     void request(AsyncRequest* req, const Resource& resource, const ActorRef<FileSourceRequest>& ref) {
         auto callback = [ref](const Response& res) {
@@ -187,7 +250,14 @@ public:
         };
 
         if (isGpstDemRequest(resource)) {
-            tasks[req] = std::make_unique<GpstDemRequest>(GpstDemWorker::get().post(resource, callback));
+            GpstDemWorker::Fallback fallback;
+            if (auto online = gpstDemOnlineResource(resource)) {
+                fallback = [self = self, req, online = *online, ref](std::shared_ptr<std::atomic<bool>> cancelled) {
+                    self.invoke(&MainResourceLoaderThread::requestGpstDemOnline, req, online, ref, cancelled);
+                };
+            }
+            tasks[req] = std::make_unique<GpstDemRequest>(
+                GpstDemWorker::get().post(resource, callback, std::move(fallback)));
             return;
         }
 
@@ -287,6 +357,7 @@ public:
     }
 
 private:
+    ActorRef<MainResourceLoaderThread> self;
     const std::shared_ptr<FileSource> assetFileSource;
     const std::shared_ptr<FileSource> databaseFileSource;
     const std::shared_ptr<FileSource> localFileSource;

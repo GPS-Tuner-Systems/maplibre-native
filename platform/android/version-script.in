@@ -2,6 +2,7 @@
   global:
     JNI_OnLoad;
     mln_gpst_set_dem_provider;
+    mln_gpst_set_dem_online_url;
 @MLN_PLUGIN_EXPORTS@
   local: *;
 };
