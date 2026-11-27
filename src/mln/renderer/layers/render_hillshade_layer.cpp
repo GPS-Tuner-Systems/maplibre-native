@@ -265,6 +265,8 @@ void RenderHillshadeLayer::update(gfx::ShaderRegistry& shaders,
             if (!renderTarget) {
                 continue;
             }
+            // Drapes over this tile sample the prepare output: re-bake them once it is valid
+            renderTarget->setProducerTileID(tileID.toUnwrapped());
             bucket.renderTarget = renderTarget;
             bucket.renderTargetPrepared = true;
 

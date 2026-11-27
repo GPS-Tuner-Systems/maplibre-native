@@ -114,6 +114,17 @@ void RenderTarget::updateDrapeGlobalUBO(const shaders::GlobalPaintParamsUBO& par
     }
 }
 
+std::size_t RenderTarget::producerContentHash(const UnwrappedTileID& tileID, std::size_t generation) {
+    std::size_t hash = 0;
+    util::hash_combine(hash, std::size_t{0x5EED}); // producer, not a drawable tile
+    util::hash_combine(hash, tileID.wrap);
+    util::hash_combine(hash, tileID.canonical.z);
+    util::hash_combine(hash, tileID.canonical.x);
+    util::hash_combine(hash, tileID.canonical.y);
+    util::hash_combine(hash, generation);
+    return hash;
+}
+
 RenderTarget::DrapeCoverage RenderTarget::computeDrapeCoverage(RenderOrchestrator& orchestrator,
                                                                const PaintParameters& parameters) const {
     DrapeCoverage coverage;
@@ -235,6 +246,16 @@ RenderTarget::DrapeCoverage RenderTarget::computeDrapeCoverage(RenderOrchestrato
             deficit = static_cast<int16_t>(drapeTileID->canonical.z - bestAncestor->canonical.z);
         }
         coverage.groups.push_back({layerGroup.getLayerIndex(), deficit});
+    });
+    // Producers (hillshade prepare) overlapping this target: their output becoming valid is
+    // new content too, as in the drape signature (see RenderTarget::getProducerGeneration)
+    orchestrator.visitRenderTargets([&](RenderTarget& renderTarget) {
+        const auto& producerTile = renderTarget.getProducerTileID();
+        if (!producerTile || renderTarget.getDrapeTileID() ||
+            !PaintParameters::tilesOverlap(*producerTile, *drapeTileID)) {
+            return;
+        }
+        coverage.contentHash += producerContentHash(*producerTile, renderTarget.getProducerGeneration());
     });
     return coverage;
 }
@@ -499,6 +520,15 @@ RenderTarget::RenderResult RenderTarget::render(RenderOrchestrator& orchestrator
     parameters.encoder->present(*offscreenTexture);
     if (drapeTileID) {
         getTexture()->generateMipmaps();
+    }
+
+    // A producer that drew something has (more) valid output: see getProducerGeneration
+    if (producerTileID && producerGeneration < ProducerGenerationCap) {
+        bool drewContent = false;
+        visitLayerGroups([&](LayerGroupBase& layerGroup) { drewContent = drewContent || !layerGroup.empty(); });
+        if (drewContent) {
+            ++producerGeneration;
+        }
     }
 
     // Render-once (hillshade prepare) target baked; skip it on subsequent frames.

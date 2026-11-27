@@ -398,6 +398,17 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
                     drapedTiles.emplace_back(tile, h);
                 });
             });
+            // Producers (hillshade prepare targets): their output becoming valid re-bakes the
+            // drapes over their tile (see RenderTarget::getProducerGeneration)
+            orchestrator.visitRenderTargets([&](RenderTarget& renderTarget) {
+                const auto& producerTile = renderTarget.getProducerTileID();
+                if (!producerTile || renderTarget.getDrapeTileID()) {
+                    return;
+                }
+                const std::size_t h = RenderTarget::producerContentHash(*producerTile, renderTarget.getProducerGeneration());
+                util::hash_combine(signature, h);
+                drapedTiles.emplace_back(*producerTile, h);
+            });
             util::hash_combine(signature, drapedGroupCount);
             util::hash_combine(signature, zoomLevel);
             parameters.drapedContentSignature = signature;

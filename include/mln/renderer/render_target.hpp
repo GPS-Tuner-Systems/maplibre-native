@@ -185,9 +185,27 @@ protected:
     // holds valid (if stale) content. Only such targets may be deferred by the drape budget;
     // a never-rendered target is always rendered to avoid showing a blank tile.
     bool hasRenderedContent = false;
+    std::optional<UnwrappedTileID> producerTileID;
+    std::size_t producerGeneration = 0;
 
 public:
     void setRenderOnce(bool value) { renderOnce = value; }
+
+    /// Marks a producer target - one whose texture a draped layer samples, i.e. a hillshade
+    /// prepare target - with the tile it belongs to. Its producer generation is part of the
+    /// drape content of the drape targets overlapping that tile (see getProducerGeneration).
+    void setProducerTileID(const UnwrappedTileID& tileID) { producerTileID = tileID; }
+    const std::optional<UnwrappedTileID>& getProducerTileID() const { return producerTileID; }
+    /// How many times this producer has rendered content, capped at ProducerGenerationCap.
+    /// A drape baked before the producer's output was valid (sampling an unrendered prepare
+    /// texture shows leftover GPU memory: another place's relief) would otherwise keep that
+    /// bake until the next zoom level, as the hillshade bucket is left out of the drape
+    /// signature. The generation moving re-bakes just the overlapping drapes, a bounded number
+    /// of times; after the cap the output is stable and the drape cache works as before.
+    std::size_t getProducerGeneration() const { return producerGeneration; }
+    static constexpr std::size_t ProducerGenerationCap = 2;
+    /// A producer's part of the drape content of the targets overlapping its tile
+    static std::size_t producerContentHash(const UnwrappedTileID& tileID, std::size_t generation);
 
 protected:
     // This target's own content signature (PaintParameters::perTargetDrapeSignature)
