@@ -51,6 +51,7 @@ each line when merging a newer upstream: if upstream fixed it, take theirs and d
 | `1051aa29a67a` | route arrows / labels missing in front of the camera over high ground: collision index projected symbols at sea level | still present |
 | `548a37a39946` | dashed paths/tracks/cycleways invisible on terrain (thin ones gone, wide ones faded): SDF, pattern and gradient line shaders used the screen perspective gamma scale in the drape pass; only the simple line shader had the drape branch | still present (found 2026-11-03) |
 | `81852b1a176b` | patch of wrong, sharp-edged, over-contrasted hillshade over terrain that stuck until the next zoom level: the drape cache left the hillshade out of its signature, so a drape baked before the hillshade prepare texture was rendered kept the leftover GPU memory. Prepare targets carry their tile and a render generation (capped at 2) in the drape signature and coverage | fork-only (drape cache is ours) |
+| `b861ae436834` | zoom to route (`cameraForLatLngBounds`) zoomed in far too much with terrain: the shape was projected at sea level while the ground-clamped centre sits on the terrain. Fit on the plane at the centre altitude | still present (upstream `cameraForLatLngs` ignores the centre altitude) |
 
 ## The app side (depends on the fork APIs above)
 
