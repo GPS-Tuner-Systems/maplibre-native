@@ -214,11 +214,16 @@ CameraOptions cameraForLatLngs(const std::vector<LatLng>& latLngs,
         return {};
     }
     Size size = transform.getState().getSize();
+    // Fit the shape on the plane at the centre's altitude (terrain: the centre rides the
+    // ground), where the screen scale follows the zoom exactly. Projected at sea level the
+    // shape looks smaller from a camera close above high ground, and the fit zoomed in far
+    // too much (route preview).
+    const double altitude = transform.getState().getCenterAltitude();
     // Calculate the bounds of the possibly rotated shape with respect to the viewport.
     ScreenCoordinate nePixel = {-INFINITY, -INFINITY};
     ScreenCoordinate swPixel = {INFINITY, INFINITY};
     for (LatLng latLng : latLngs) {
-        ScreenCoordinate pixel = transform.latLngToScreenCoordinate(latLng);
+        ScreenCoordinate pixel = transform.latLngToScreenCoordinate(latLng, altitude);
         swPixel.x = std::min(swPixel.x, pixel.x);
         nePixel.x = std::max(nePixel.x, pixel.x);
         swPixel.y = std::min(swPixel.y, pixel.y);
@@ -253,7 +258,7 @@ CameraOptions cameraForLatLngs(const std::vector<LatLng>& latLngs,
     centerPixel /= 2.0;
 
     return CameraOptions()
-        .withCenter(transform.screenCoordinateToLatLng(centerPixel))
+        .withCenter(transform.screenCoordinateToLatLng(centerPixel, altitude))
         .withPadding(padding)
         .withZoom(zoom);
 }
